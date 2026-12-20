@@ -1,9 +1,9 @@
 [package]
 name = "clash-verge-cli"
-version = "0.1.1"
+version = "0.2.1"
 edition = "2024"
 license = "GPL-3.0-only"
-description = "A small Linux CLI client for the Clash Verge Rev service IPC"
+description = "A distro-independent Linux CLI client for the Clash Verge Rev service IPC"
 
 [dependencies]
 anyhow = "1.0"
