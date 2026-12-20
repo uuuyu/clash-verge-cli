@@ -90,17 +90,11 @@ pub async fn start(config_arg: Option<PathBuf>) -> Result<()> {
     let generation = result.session.generation;
     if let Err(save_error) = session::save_session(&SavedSession { generation, token: token.clone() }) {
         let proof = OwnerSessionProof { generation, token };
-        match clash_verge_service_ipc::stop_clash(&cred, &proof).await {
-            Ok(stop_response) if stop_response.code == 0 => {
-                bail!("Mihomo was started, but saving the CLI session failed; the newly started core was rolled back. Session-save error: {}", save_error);
-            }
-            Ok(stop_response) => {
-                bail!("Mihomo was started, but saving the CLI session failed and rollback was refused ({}): {}. Session-save error: {}", stop_response.code, stop_response.message, save_error);
-            }
-            Err(stop_error) => {
-                bail!("Mihomo was started, but saving the CLI session failed and rollback IPC failed: {}. Session-save error: {}", stop_error, save_error);
-            }
-        }
+        let stop_result = clash_verge_service_ipc::stop_clash(&cred, &proof)
+            .await
+            .map(|response| (response.code, response.message))
+            .map_err(anyhow::Error::from);
+        return Err(session_save_rollback_error(save_error, stop_result));
     }
 
     println!("Mihomo started through clash-verge-service.");
@@ -120,7 +114,7 @@ pub async fn stop() -> Result<()> {
     ensure!(status.code == 0, "cannot query service status: {} ({})", status.message, status.code);
     let status = status.data.context("service omitted status data")?;
     ensure!(
-        status.is_active && status.active_generation == Some(saved.generation),
+        active_generation_matches(status.is_active, status.active_generation, saved.generation),
         "the active service generation does not match this CLI's saved session; refusing to stop another owner's core"
     );
 
@@ -130,6 +124,60 @@ pub async fn stop() -> Result<()> {
     session::remove_session()?;
     println!("CLI-owned Mihomo session stopped through clash-verge-service.");
     Ok(())
+}
+
+fn active_generation_matches(is_active: bool, active_generation: Option<u64>, saved_generation: u64) -> bool {
+    is_active && active_generation == Some(saved_generation)
+}
+
+fn session_save_rollback_error(
+    save_error: anyhow::Error,
+    stop_result: Result<(u16, String)>,
+) -> anyhow::Error {
+    match stop_result {
+        Ok((0, _)) => anyhow::anyhow!(
+            "Mihomo was started, but saving the CLI session failed; the newly started core was rolled back. Session-save error: {save_error}"
+        ),
+        Ok((code, message)) => anyhow::anyhow!(
+            "Mihomo was started, but saving the CLI session failed and rollback was refused ({}): {}. Session-save error: {save_error}",
+            code, message
+        ),
+        Err(stop_error) => anyhow::anyhow!(
+            "Mihomo was started, but saving the CLI session failed and rollback IPC failed: {stop_error}. Session-save error: {save_error}"
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{active_generation_matches, session_save_rollback_error};
+
+    #[test]
+    fn generation_mismatch_refuses_local_stop_precheck() {
+        assert!(!active_generation_matches(true, Some(9), 10));
+        assert!(!active_generation_matches(false, Some(10), 10));
+        assert!(!active_generation_matches(true, None, 10));
+        assert!(active_generation_matches(true, Some(10), 10));
+    }
+
+    #[test]
+    fn reports_rollback_outcome_after_session_save_failure() {
+        let rolled_back = session_save_rollback_error(
+            anyhow::anyhow!("disk full"),
+            Ok((0, "ok".into())),
+        );
+        assert!(rolled_back.to_string().contains("newly started core was rolled back"));
+        assert!(rolled_back.to_string().contains("disk full"));
+
+        let refused = session_save_rollback_error(
+            anyhow::anyhow!("disk full"),
+            Ok((403, "stale proof".into())),
+        );
+        assert!(refused.to_string().contains("rollback was refused (403)"));
+
+        let unavailable = session_save_rollback_error(anyhow::anyhow!("disk full"), Err(anyhow::anyhow!("offline")));
+        assert!(unavailable.to_string().contains("rollback IPC failed: offline"));
+    }
 }
 
 
